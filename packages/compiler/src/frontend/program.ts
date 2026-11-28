@@ -1055,9 +1055,8 @@ function externalTypeFileClosure7(
  * as a root. */
 function declarationTwinRoots7(program: ts.Program): string[] {
   const roots: string[] = [];
-  for (const sf of program.getSourceFiles()) {
-    if (!sf.isDeclarationFile) continue;
-    const sibling = projectDtsRuntimeSibling(sf.fileName);
+  for (const fileName of program.getSourceFileNames()) {
+    const sibling = projectDtsRuntimeSibling(fileName);
     if (sibling !== null) roots.push(sibling);
   }
   return roots;
@@ -4328,7 +4327,7 @@ function isExportSpecifierReference7(ref: ts.Identifier): boolean {
  * that stays refused. */
 function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol): string | null {
   const checker = program.getTypeChecker();
-  for (const sf of program.getSourceFiles()) {
+  for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile) continue;
     const locals: ts.Symbol[] = [];
     ts.walkPreorder(sf, (node) => {
