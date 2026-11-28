@@ -1,21 +1,41 @@
 name: zero-cost gate
 
-# Runs scripts/zero-cost-gate.mjs between two scriptc commits, sharded over hosted runners, and merges the shards'
-# reports with scripts/zero-cost-merge.mjs. The gate compiles the benchmark workloads, the self-hosted compiler, the
-# emitter fixtures and the TypeScript corpus with both compilers and requires byte-identical IR, LLVM and release
-# executables (CONTRIBUTING.md, AGENTS.md).
-#
-# To compare another pair, change BASELINE_* and CANDIDATE_* below and push this branch.
+# Runs benchmarks and scripts/zero-cost-gate.mjs between two scriptc commits on hosted runners.
+# Native artifacts are cached across runs so TypeScript-only compiler changes skip the C++/Zig build.
+# Supports full mode (bench + 8 bench/corpus shards + self-hosting fixtures + self-compile budget)
+# and bench-only mode via workflow_dispatch.
 on:
   push:
     branches: [ci/zero-cost-gate]
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: full (bench + 8 shards + fixtures + self-budget) or bench-only"
+        type: choice
+        options: [full, bench-only]
+        default: full
+      baseline_repository:
+        description: "Baseline repository"
+        type: string
+        default: yukkes/scriptc
+      baseline_ref:
+        description: "Baseline ref"
+        type: string
+        default: perf/static-write-targets
+      candidate_repository:
+        description: "Candidate repository"
+        type: string
+        default: yukkes/scriptc
+      candidate_ref:
+        description: "Candidate ref"
+        type: string
+        default: perf/static-dispatch-index
 
 env:
-  BASELINE_REPOSITORY: vercel-labs/scriptc
-  BASELINE_REF: v0.4.17
-  CANDIDATE_REPOSITORY: yukkes/scriptc
-  CANDIDATE_REF: perf/static-write-targets
+  BASELINE_REPOSITORY: ${{ inputs.baseline_repository || 'yukkes/scriptc' }}
+  BASELINE_REF: ${{ inputs.baseline_ref || 'perf/static-write-targets' }}
+  CANDIDATE_REPOSITORY: ${{ inputs.candidate_repository || 'yukkes/scriptc' }}
+  CANDIDATE_REF: ${{ inputs.candidate_ref || 'perf/static-dispatch-index' }}
   SHARDS: 8
   LLVM_VERSION: 22.1.8
 
@@ -23,16 +43,277 @@ permissions:
   contents: read
 
 concurrency:
-  group: zero-cost-gate
+  group: zero-cost-gate-${{ inputs.candidate_ref || 'perf/static-dispatch-index' }}-${{ inputs.mode || 'full' }}
   cancel-in-progress: true
 
 jobs:
-  # The LLVM helper and the runtime pack, built once with the candidate's own composite actions (they expect the
-  # repository at the workspace root) and shared with the shards. A change to the compiler's TypeScript leaves them
-  # unchanged, so both compilers link the same native artifacts.
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: native-cache
+        with:
+          path: |
+            packages/llvm-linux-x64-gnu/bin
+            packages/runtime-linux-x64-gnu/artifacts
+            packages/runtime-linux-x64-gnu/runtime-pack.json
+          key: native-linux-x64-gnu-${{ hashFiles('packages/runtime/**', 'packages/runtime-pack-common/**', 'packages/llvm-linux-x64-gnu/scripts/**', 'packages/runtime-linux-x64-gnu/scripts/**', 'scripts/toolchain.sha256') }}
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/llvm-linux
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        run: pnpm install --frozen-lockfile
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/zig
+      - if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/native-packages
+        with:
+          target: linux-x64-gnu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-linux-x64-gnu
+          path: |
+            packages/llvm-linux-x64-gnu/bin
+            packages/runtime-linux-x64-gnu/artifacts
+            packages/runtime-linux-x64-gnu/runtime-pack.json
+          retention-days: 3
+
+  bench:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+          path: candidate
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.BASELINE_REPOSITORY }}
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: candidate/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            candidate/pnpm-lock.yaml
+            baseline/pnpm-lock.yaml
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: llvm
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-linux-x64-${{ hashFiles('candidate/scripts/toolchain.sha256') }}
+      - name: Install LLVM
+        run: |
+          if ! dpkg-query -W -f='${Status}\n' g++ zlib1g-dev libzstd-dev 2>/dev/null | grep -c '^install ok installed$' | grep -qx 3; then
+            sudo apt-get update
+            sudo apt-get install --yes g++ zlib1g-dev libzstd-dev
+          fi
+          if [ "${{ steps.llvm.outputs.cache-hit }}" != true ]; then
+            curl -fL --retry 4 --retry-delay 30 -o "$RUNNER_TEMP/llvm.tar.xz" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+            (cd candidate && sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm.tar.xz" "LLVM-$LLVM_VERSION-Linux-X64.tar.xz")
+            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP"
+            mv "$RUNNER_TEMP/LLVM-$LLVM_VERSION-Linux-X64" "$RUNNER_TEMP/llvm-$LLVM_VERSION"
+          fi
+          echo "LLVM_DIR=$RUNNER_TEMP/llvm-$LLVM_VERSION/lib/cmake/llvm" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-linux-x64-gnu
+          path: native
+      - name: Install and build both checkouts
+        run: |
+          for dir in candidate baseline; do
+            cp -a native/. "$dir/packages/"
+            (cd "$dir" && pnpm install --frozen-lockfile && pnpm build)
+          done
+      - name: Synthetic static dispatch benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile
+
+          def gen_reads(n):
+              out = []
+              for i in range(n):
+                  out.append(f"class Base{i} {{ static count{i} = {i}; static getVal() {{ return {i}; }} }}")
+                  out.append(f"class Sub{i} extends Base{i} {{ static count{i} = {i + 1}; }}")
+              out.append("const classes: unknown[] = [];")
+              for i in range(n):
+                  out.append(f"classes.push(Base{i}, Sub{i});")
+              out.append("function probe(x: any): number {")
+              out.append("  let s = 0;")
+              for i in range(n):
+                  out.append(f"  s += (x.count{i} ?? 0) + (x.unrelatedProp{i} ?? 0);")
+              out.append("  return s;")
+              out.append("}")
+              out.append("let sum = 0; for (const c of classes) sum += probe(c); console.log(sum);")
+              return "\n".join(out)
+
+          def gen_writes(n):
+              out = []
+              for i in range(n):
+                  out.append(f"class Base{i} {{ static count{i} = 0; static label = 'b{i}'; }}")
+                  for j in range(3):
+                      out.append(f"class Sub{i}_{j} extends Base{i} {{ static extra{j} = {j}; }}")
+              out.append("const classes: unknown[] = [];")
+              for i in range(n):
+                  out.append(f"classes.push(Base{i}, Sub{i}_0, Sub{i}_1, Sub{i}_2);")
+              for i in range(n):
+                  out.append(f"function bump{i}(c: any): void {{ c.count{i} = (c.count{i} ?? 0) + 1; c.label = 'x{i}'; c.other{i} = {i}; }}")
+              out.append("let total = 0; for (const c of classes) {")
+              for i in range(n):
+                  out.append(f"  bump{i}(c); total++;")
+              out.append("} console.log(total);")
+              return "\n".join(out)
+
+          def measure(tree, src_path, ir_path):
+              env = {**os.environ, "SCRIPTC_TIMING": "1", "SCRIPTC_NO_CACHE": "1"}
+              res = subprocess.run(
+                  ["node", f"{tree}/packages/cli/dist/bootstrap.js", "build", src_path, "--emit=ir", "-o", ir_path],
+                  capture_output=True, text=True, env=env, check=True
+              )
+              cdd = lower = None
+              for line in res.stderr.splitlines():
+                  m = re.match(r'^scriptc (?:lowering|timing) (\{.*\})$', line)
+                  if not m: continue
+                  ev = json.loads(m.group(1))
+                  if ev.get("phase") == "class-dynamic-dispatch": cdd = ev["phase_ms"]
+                  if ev.get("phase") == "lower": lower = ev["phase_ms"]
+              return cdd, lower
+
+          ws = os.environ["GITHUB_WORKSPACE"]
+          rows = []
+          with tempfile.TemporaryDirectory() as td:
+              for label, content in [("static-reads-400", gen_reads(200)), ("static-writes-400", gen_writes(100))]:
+                  src = os.path.join(td, f"{label}.ts")
+                  with open(src, "w") as f: f.write(content)
+                  b_ir = os.path.join(td, f"{label}.base.ir.json")
+                  c_ir = os.path.join(td, f"{label}.cand.ir.json")
+                  b_cdd, b_low = measure(f"{ws}/baseline", src, b_ir)
+                  c_cdd, c_low = measure(f"{ws}/candidate", src, c_ir)
+                  same = open(b_ir, "rb").read() == open(c_ir, "rb").read()
+                  rows.append((label, b_cdd, c_cdd, b_low, c_low, same))
+                  assert same, f"IR differs for {label}"
+
+          lines = [
+              f"### Synthetic static dispatch benchmarks (`{os.environ['BASELINE_REF']}` vs `{os.environ['CANDIDATE_REF']}`)",
+              "",
+              "| Benchmark | `class-dynamic-dispatch` before | after | delta | `lower` before | after | delta | IR |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+          ]
+          for label, b_cdd, c_cdd, b_low, c_low, same in rows:
+              d_cdd = (c_cdd - b_cdd) / b_cdd * 100
+              d_low = (c_low - b_low) / b_low * 100
+              lines.append(
+                  f"| `{label}` | {b_cdd:.1f} ms | {c_cdd:.1f} ms | {d_cdd:+.1f}% | "
+                  f"{b_low:.1f} ms | {c_low:.1f} ms | {d_low:+.1f}% | {'identical' if same else 'DIFFERS'} |"
+              )
+          text = "\n".join(lines) + "\n"
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(text)
+          PY
+      - name: Zero-cost gate bench suite with timing
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/zero-cost-gate.mjs --baseline="$GITHUB_WORKSPACE/baseline" --candidate=. \
+            --set=bench --timing-runs=5 --json="$GITHUB_WORKSPACE/bench.json" \
+            | tee "$GITHUB_WORKSPACE/bench.txt"
+          {
+            echo ""
+            echo "### Bench zero-cost gate"
+            echo '```'
+            tail -n 20 "$GITHUB_WORKSPACE/bench.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-report
+          path: |
+            bench.json
+            bench.txt
+          retention-days: 7
+
+  fixtures:
+    needs: native
+    if: ${{ inputs.mode != 'bench-only' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+          path: candidate
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.BASELINE_REPOSITORY }}
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: candidate/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            candidate/pnpm-lock.yaml
+            baseline/pnpm-lock.yaml
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-linux-x64-gnu
+          path: native
+      - name: Install and build both checkouts
+        run: |
+          for dir in candidate baseline; do
+            cp -a native/. "$dir/packages/"
+            (cd "$dir" && pnpm install --frozen-lockfile && pnpm build)
+          done
+      - name: Self-hosting emitter fixtures zero-cost gate
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/zero-cost-gate.mjs --baseline="$GITHUB_WORKSPACE/baseline" --candidate=. \
+            --set=self --only='^fixture/' --timing-runs=1 --fixture-timing-runs=1 --json="$GITHUB_WORKSPACE/fixtures.json" \
+            | tee "$GITHUB_WORKSPACE/fixtures.txt"
+          {
+            echo "### Self-hosting fixtures zero-cost gate"
+            echo '```'
+            cat "$GITHUB_WORKSPACE/fixtures.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  self-budget:
+    needs: native
+    if: ${{ inputs.mode != 'bench-only' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -45,23 +326,23 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
-      - uses: ./.github/actions/llvm-linux
-      - run: pnpm install --frozen-lockfile
-      - uses: ./.github/actions/zig
-      - uses: ./.github/actions/native-packages
-        with:
-          target: linux-x64-gnu
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: native-linux-x64-gnu
-          path: |
-            packages/llvm-linux-x64-gnu/bin
-            packages/runtime-linux-x64-gnu/artifacts
-            packages/runtime-linux-x64-gnu/runtime-pack.json
-          retention-days: 3
+          path: native
+      - name: Install and build candidate
+        run: |
+          cp -a native/. packages/
+          pnpm install --frozen-lockfile && pnpm build
+      - name: Self-compile budget check
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/self-compile-budget.mjs --check | tee "$GITHUB_WORKSPACE/self-budget.txt"
 
   gate:
     needs: native
+    if: ${{ inputs.mode != 'bench-only' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -89,7 +370,6 @@ jobs:
           cache-dependency-path: |
             candidate/pnpm-lock.yaml
             baseline/pnpm-lock.yaml
-      # The same pinned LLVM distribution as .github/actions/llvm-linux, for linking and the emitter's checks.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: llvm
         with:
@@ -122,9 +402,11 @@ jobs:
           done
       - name: Zero-cost gate, shard ${{ matrix.shard }}/${{ env.SHARDS }}
         working-directory: candidate
+        shell: bash
         run: |
+          set -euo pipefail
           node scripts/zero-cost-gate.mjs --baseline="$GITHUB_WORKSPACE/baseline" --candidate=. \
-            --shard=${{ matrix.shard }}/$SHARDS --json="$GITHUB_WORKSPACE/shard-${{ matrix.shard }}.json" \
+            --set=bench,corpus --shard=${{ matrix.shard }}/$SHARDS --json="$GITHUB_WORKSPACE/shard-${{ matrix.shard }}.json" \
             | tee "$GITHUB_WORKSPACE/shard-${{ matrix.shard }}.txt"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -137,7 +419,7 @@ jobs:
 
   merge:
     needs: gate
-    if: always()
+    if: ${{ always() && inputs.mode != 'bench-only' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -153,6 +435,8 @@ jobs:
           merge-multiple: true
           path: shards
       - name: Merge the shards' verdicts
+        shell: bash
         run: |
+          set -euo pipefail
           ls shards
           node scripts/zero-cost-merge.mjs shards/shard-*.json | tee "$GITHUB_STEP_SUMMARY"
