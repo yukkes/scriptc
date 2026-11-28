@@ -5,8 +5,6 @@ name: zero-cost gate
 # Supports full mode (bench + 8 bench/corpus shards + self-hosting fixtures + self-compile budget)
 # and bench-only mode via workflow_dispatch.
 on:
-  push:
-    branches: [ci/zero-cost-gate]
   workflow_dispatch:
     inputs:
       mode:
@@ -234,6 +232,12 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write(text)
           PY
+      - name: Declaration boundary tests
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run tests/harness/decl-boundary.test.ts
       - name: Zero-cost gate bench suite with timing
         working-directory: candidate
         shell: bash
