@@ -1,0 +1,158 @@
+name: zero-cost gate
+
+# Runs scripts/zero-cost-gate.mjs between two scriptc commits, sharded over hosted runners, and merges the shards'
+# reports with scripts/zero-cost-merge.mjs. The gate compiles the benchmark workloads, the self-hosted compiler, the
+# emitter fixtures and the TypeScript corpus with both compilers and requires byte-identical IR, LLVM and release
+# executables (CONTRIBUTING.md, AGENTS.md).
+#
+# To compare another pair, change BASELINE_* and CANDIDATE_* below and push this branch.
+on:
+  push:
+    branches: [ci/zero-cost-gate]
+  workflow_dispatch:
+
+env:
+  BASELINE_REPOSITORY: vercel-labs/scriptc
+  BASELINE_REF: 97248e923e1ad5b06c0e2c6bee5cd9f0a18f5b86 # v0.4.17
+  CANDIDATE_REPOSITORY: yukkes/scriptc
+  CANDIDATE_REF: perf/static-write-targets
+  SHARDS: 8
+  LLVM_VERSION: 22.1.8
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zero-cost-gate
+  cancel-in-progress: true
+
+jobs:
+  # The LLVM helper and the runtime pack, built once with the candidate's own composite actions (they expect the
+  # repository at the workspace root) and shared with the shards. A change to the compiler's TypeScript leaves them
+  # unchanged, so both compilers link the same native artifacts.
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: ./.github/actions/llvm-linux
+      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/zig
+      - uses: ./.github/actions/native-packages
+        with:
+          target: linux-x64-gnu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-linux-x64-gnu
+          path: |
+            packages/llvm-linux-x64-gnu/bin
+            packages/runtime-linux-x64-gnu/artifacts
+            packages/runtime-linux-x64-gnu/runtime-pack.json
+          retention-days: 3
+
+  gate:
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+          path: candidate
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.BASELINE_REPOSITORY }}
+          ref: ${{ env.BASELINE_REF }}
+          path: baseline
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: 11.1.3
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: candidate/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            candidate/pnpm-lock.yaml
+            baseline/pnpm-lock.yaml
+      # The same pinned LLVM distribution as .github/actions/llvm-linux, for linking and the emitter's checks.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: llvm
+        with:
+          path: ${{ runner.temp }}/llvm-${{ env.LLVM_VERSION }}
+          key: llvm-${{ env.LLVM_VERSION }}-linux-x64-${{ hashFiles('candidate/scripts/toolchain.sha256') }}
+      - name: Install LLVM
+        run: |
+          if ! dpkg-query -W -f='${Status}\n' g++ zlib1g-dev libzstd-dev 2>/dev/null | grep -c '^install ok installed$' | grep -qx 3; then
+            sudo apt-get update
+            sudo apt-get install --yes g++ zlib1g-dev libzstd-dev
+          fi
+          if [ "${{ steps.llvm.outputs.cache-hit }}" != true ]; then
+            curl -fL --retry 4 --retry-delay 30 -o "$RUNNER_TEMP/llvm.tar.xz" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+            (cd candidate && sh scripts/verify-toolchain.sh "$RUNNER_TEMP/llvm.tar.xz" "LLVM-$LLVM_VERSION-Linux-X64.tar.xz")
+            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP"
+            mv "$RUNNER_TEMP/LLVM-$LLVM_VERSION-Linux-X64" "$RUNNER_TEMP/llvm-$LLVM_VERSION"
+          fi
+          echo "LLVM_DIR=$RUNNER_TEMP/llvm-$LLVM_VERSION/lib/cmake/llvm" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native-linux-x64-gnu
+          path: native
+      - name: Install and build both checkouts
+        run: |
+          for dir in candidate baseline; do
+            cp -a native/. "$dir/packages/"
+            (cd "$dir" && pnpm install --frozen-lockfile && pnpm build)
+          done
+      - name: Zero-cost gate, shard ${{ matrix.shard }}/${{ env.SHARDS }}
+        working-directory: candidate
+        run: |
+          node scripts/zero-cost-gate.mjs --baseline="$GITHUB_WORKSPACE/baseline" --candidate=. \
+            --shard=${{ matrix.shard }}/$SHARDS --json="$GITHUB_WORKSPACE/shard-${{ matrix.shard }}.json" \
+            | tee "$GITHUB_WORKSPACE/shard-${{ matrix.shard }}.txt"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shard-${{ matrix.shard }}
+          path: |
+            shard-${{ matrix.shard }}.json
+            shard-${{ matrix.shard }}.txt
+          retention-days: 7
+
+  merge:
+    needs: gate
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.CANDIDATE_REPOSITORY }}
+          ref: ${{ env.CANDIDATE_REF }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: shards
+      - name: Merge the shards' verdicts
+        run: |
+          ls shards
+          node scripts/zero-cost-merge.mjs shards/shard-*.json | tee "$GITHUB_STEP_SUMMARY"
