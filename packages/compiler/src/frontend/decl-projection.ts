@@ -799,19 +799,24 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
         if (!jsNode.parent.parent || !ts.isInterfaceDeclaration(jsNode.parent.parent)) return false;
       }
       let jsType: ts.Type | null;
-      let declType: ts.Type | null;
       try {
         jsType = ts.isExpressionWithTypeArguments(jsNode)
           ? jsChecker.getTypeAtLocation(jsNode)
           : jsChecker.getTypeFromTypeNode(jsNode as ts.TypeNode);
+      } catch {
+        return false;
+      }
+      if (!isAnyish(jsType)) return false;
+      if (!namesPackageSymbol(declNode)) return false;
+      let declType: ts.Type | null;
+      try {
         declType = ts.isExpressionWithTypeArguments(declNode)
           ? declChecker.getTypeAtLocation(declNode)
           : declChecker.getTypeFromTypeNode(declNode as ts.TypeNode);
       } catch {
         return false;
       }
-      if (!isAnyish(jsType) || declType === null) return false;
-      if (!namesPackageSymbol(declNode)) return false;
+      if (declType === null) return false;
       const alias = printer.project(declType);
       if (alias === null) return false;
       const start = ts.tokenStartOfNode(jsNode);
@@ -861,19 +866,23 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       } else if (ts.isTaggedTemplateExpression(d)) {
         produced = declaredInPackage(declSymbol(d.tag));
       } else if (ts.isPropertyAccessExpression(d) || ts.isElementAccessExpression(d)) {
-        const recvDecl = typeAt(declChecker, d.expression);
         const recvJs = typeAt(jsChecker, (jsNode as ts.PropertyAccessExpression).expression);
-        const recvProjectable = recvDecl !== null && printer.projectable(recvDecl);
-        produced = !recvProjectable || (recvJs !== null && !isAnyish(recvJs));
-        // A projectable receiver the JavaScript world types `any` is
-        // usually typed by another candidate. One that is a package value
-        // nothing projects stays `any`, such as a safeParse result narrowed
-        // to its success arm (the whole result is not data: its error arm
-        // is a class): the read crosses here instead, if the suppression
-        // below confirms the receiver stays untyped.
-        if (!produced) {
+        if (recvJs !== null && !isAnyish(recvJs)) {
           produced = true;
-          deferred.add(jsNode);
+        } else {
+          const recvDecl = typeAt(declChecker, d.expression);
+          const recvProjectable = recvDecl !== null && printer.projectable(recvDecl);
+          produced = !recvProjectable;
+          // A projectable receiver the JavaScript world types `any` is
+          // usually typed by another candidate. One that is a package value
+          // nothing projects stays `any`, such as a safeParse result narrowed
+          // to its success arm (the whole result is not data: its error arm
+          // is a class): the read crosses here instead, if the suppression
+          // below confirms the receiver stays untyped.
+          if (!produced) {
+            produced = true;
+            deferred.add(jsNode);
+          }
         }
       } else if (ts.isAwaitExpression(d)) {
         const inner = withoutParenthesesNonNullAwait(d.expression);
