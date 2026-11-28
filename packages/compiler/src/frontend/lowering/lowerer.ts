@@ -13602,6 +13602,26 @@ export class Lowerer {
         } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body))
           flow(node.body as ts.Expression, contextualOrNull(node.body as ts.Expression));
       };
+      // The contextual types visit asks, in one batch (a superset: the walk is
+      // syntactic only, so it asks no checker question visit would not).
+      const contextualTargets: ts.Node[] = [];
+      for (const sf of sourceFiles)
+        ts.walkPreorder(sf, (node) => {
+          if ((ts.isReturnStatement(node) || ts.isYieldExpression(node)) && node.expression)
+            contextualTargets.push(node.expression);
+          else if (ts.isCallExpression(node) || ts.isNewExpression(node))
+            contextualTargets.push(...(node.arguments?.nodes ?? []));
+          else if (ts.isPropertyAssignment(node)) contextualTargets.push(node.initializer);
+          else if (ts.isShorthandPropertyAssignment(node)) contextualTargets.push(node.name);
+          else if (ts.isArrayLiteralExpression(node)) {
+            for (const element of node.elements.nodes)
+              if (!ts.isSpreadElement(element) && !ts.isOmittedExpression(element))
+                contextualTargets.push(element);
+          } else if (ts.isArrowFunction(node) && !ts.isBlock(node.body))
+            contextualTargets.push(node.body);
+          return undefined;
+        });
+      this.checker.prefetchContextualTypes(contextualTargets);
       for (const sf of sourceFiles)
         ts.walkPreorder(sf, (node) => {
           // A checker panic hides this conversion: any array.
