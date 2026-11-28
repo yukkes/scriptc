@@ -5,17 +5,18 @@ name: zero-cost gate
 # emitter fixtures and the TypeScript corpus with both compilers and requires byte-identical IR, LLVM and release
 # executables (CONTRIBUTING.md, AGENTS.md).
 #
-# To compare another pair, change BASELINE_* and CANDIDATE_* below and push this branch.
+# To compare another pair, change BASELINE_* and CANDIDATE_* below and push this branch, or a branch named
+# ci/zero-cost-gate-<name> (each branch has its own concurrency group).
 on:
   push:
-    branches: [ci/zero-cost-gate]
+    branches: [ci/zero-cost-gate, ci/zero-cost-gate-*]
   workflow_dispatch:
 
 env:
   BASELINE_REPOSITORY: vercel-labs/scriptc
   BASELINE_REF: v0.4.17
   CANDIDATE_REPOSITORY: yukkes/scriptc
-  CANDIDATE_REF: perf/static-write-targets
+  CANDIDATE_REF: perf/batch-contextual-targets
   SHARDS: 8
   LLVM_VERSION: 22.1.8
 
@@ -23,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: zero-cost-gate
+  group: zero-cost-gate-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
