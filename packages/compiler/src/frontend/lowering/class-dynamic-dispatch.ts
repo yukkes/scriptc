@@ -2705,8 +2705,13 @@ export class ClassDynamicDispatch {
   }
 
   /** Per function, the body whose native static writes already update the
-   * tables and the number of installed tables it was synced for. */
-  private readonly syncedBodies = new Map<IrFunction, { body: IrStmt[]; version: number }>();
+   * tables, the number of installed tables it was synced for, and (for a
+   * non-generated body that needed no rewrite) its non-local write targets so
+   * later table installations do not re-walk its AST when none of them match. */
+  private readonly syncedBodies = new Map<
+    IrFunction,
+    { body: IrStmt[]; version: number; globalWrites?: readonly string[] | null }
+  >();
 
   /** Keeps each installed table's data properties equal to the native
    * storage. The table holds a static field as an own data property, as
@@ -2728,31 +2733,54 @@ export class ClassDynamicDispatch {
     for (const fn of functions) {
       const synced = this.syncedBodies.get(fn);
       if (synced?.body === fn.body && synced.version === version) continue;
-      const writes = (body: IrStmt[]): boolean => {
+      if (
+        synced?.body === fn.body &&
+        synced.globalWrites !== undefined &&
+        !this.generated.has(fn)
+      ) {
+        if (synced.globalWrites === null || !synced.globalWrites.some((id) => globals.has(id))) {
+          synced.version = version;
+          continue;
+        }
+      } else {
+        const own = new Set<string>();
+        for (const param of fn.params) own.add(param.localId);
+        for (const local of fn.locals) own.add(local.id);
         let found = false;
-        const stmt = (node: IrStmt): boolean => {
+        let globalWrites: Set<string> | null = null;
+        const noteWrite = (localId: string): void => {
+          if (globals.has(localId)) {
+            found = true;
+            return;
+          }
+          if (!own.has(localId)) (globalWrites ??= new Set()).add(localId);
+        };
+        const scanStmt = (node: IrStmt): boolean => {
           if (found) return false;
           if (isStaticTableSync(node)) return true;
-          if (node.kind === "assign" && globals.has(node.localId)) found = true;
-          return !found && everyStmtChild(node, expr, stmt);
+          if (node.kind === "assign") noteWrite(node.localId);
+          return !found && everyStmtChild(node, scanExpr, scanStmt);
         };
-        const expr = (node: IrExpr): boolean => {
+        const scanExpr = (node: IrExpr): boolean => {
           if (found) return false;
           if (isStaticTableSyncExpr(node)) return true;
-          if (node.kind === "incDec" && globals.has(node.localId)) found = true;
+          if (node.kind === "incDec") noteWrite(node.localId);
           if (
             node.kind === "libCall" &&
             (STATIC_DELETE_CALLS.has(node.fn) || STATIC_SOURCE_CALLS.has(node.fn))
           )
             found = true;
-          return !found && everyExprChild(node, expr, stmt);
+          return !found && everyExprChild(node, scanExpr, scanStmt);
         };
-        body.every(stmt);
-        return found;
-      };
-      if (!writes(fn.body)) {
-        this.syncedBodies.set(fn, { body: fn.body, version });
-        continue;
+        fn.body.every(scanStmt);
+        if (!found) {
+          this.syncedBodies.set(fn, {
+            body: fn.body,
+            version,
+            globalWrites: globalWrites === null ? null : [...globalWrites],
+          });
+          continue;
+        }
       }
       const tableStore = (globalId: string, stored: IrExpr, loc: SrcLoc): IrStmt => {
         const { info, name } = globals.get(globalId)!;
